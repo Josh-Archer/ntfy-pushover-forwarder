@@ -60,7 +60,7 @@ Keep credentials in environment variables or Kubernetes Secrets. Per-topic token
 | `DeduplicationStorePath` | Empty disables legacy dedupe/cursor files; the durable queue still persists cursors. When set, legacy cursors use a sibling `cursors.json` file |
 | `InitialSince` | ntfy `since` used for a topic with no saved cursor (default `10m`; empty streams live-only) |
 | `SendRecoveryAlerts` | `true` |
-| `HttpPort` | `8080`; zero disables the HTTP listener |
+| `HttpPort` | `8080`; plain HTTP for `/healthz` and `/metrics`; zero disables the listener. See [Production TLS](#production-tls). |
 | `MaxAttachmentBytes` | `2621440`; negative values restore the default |
 | `MaxRetries` | `3` total delivery attempts, minimum 1 |
 | `QueueStorePath` | Defaults to `queue.json` beside the dedupe file, or in the working directory; mount this directory on durable storage |
@@ -73,6 +73,12 @@ Keep credentials in environment variables or Kubernetes Secrets. Per-topic token
 | `GrokBotMinimumPriority` | `4`; omitted ntfy priorities are treated as `3`. Applied independently of `MinimumPriority` |
 | `GrokBotExclusiveTopics` | Empty. Topics sent to Grok Bot only and never to Pushover at any priority; each must be a configured topic and requires `GrokBotWebhookUrl` (Helm: `grokBot.exclusiveTopics`) |
 | `Routes` | Empty (uses legacy settings as default routes). Declarative list of `{Topics, MinimumPriority, Tags, Sinks}` rules (Helm: `forwarder.routes`) |
+
+### Production TLS
+
+TLS is required for production deployments. Use `https://` URLs for `NtfyUrl` and `PushoverUrl`. If the webhook is enabled, use HTTPS for `GrokBotWebhookUrl` as well. Plain HTTP on these connections can expose credentials, including Pushover tokens, and message content to anyone who can observe the traffic.
+
+The built-in listener serves `/healthz` and `/metrics` over plain HTTP on port `8080` by default. For remote access in production, put these endpoints behind a TLS-terminating reverse proxy or ingress and restrict direct access to the HTTP port to trusted components such as the proxy and local probes. If neither endpoint is needed, set `HttpPort=0` to disable the listener.
 
 ### Declarative route configuration (`Routes`)
 
