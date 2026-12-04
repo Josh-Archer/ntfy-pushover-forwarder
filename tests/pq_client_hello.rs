@@ -77,11 +77,16 @@ async fn http_client_offers_x25519mlkem768_first() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
-        let (mut s, _) = listener.accept().await.unwrap();
+        let (mut s, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("client never connected to the local listener")
+            .unwrap();
         read_client_hello(&mut s).await
     });
-    // Same client stack as Forwarder::new.
+    // Same client stack as Forwarder::new. no_proxy: a proxy set in the environment would take the
+    // connection away from the listener.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
