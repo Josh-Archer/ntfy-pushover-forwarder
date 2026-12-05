@@ -81,6 +81,50 @@ fn config_rejects_dedupe_file_named_cursors_json() {
     );
 }
 #[test]
+fn config_validates_topic_tokens_without_exposing_secrets() {
+    let base = [
+        ("Forwarder__NtfyUrl", "http://localhost"),
+        ("Forwarder__PushoverUserKey", "user"),
+        ("Forwarder__PushoverDefaultToken", "app"),
+        ("Forwarder__Topics", "[\"alerts\"]"),
+    ];
+    for valid in ["aBc123XyZ09", ""] {
+        let cfg = Config::load(
+            Path::new("/nonexistent"),
+            base.into_iter()
+                .chain([("Forwarder__TopicTokens__alerts", valid)])
+                .map(|(k, v)| (k.into(), v.into())),
+        )
+        .unwrap();
+        let expected = if valid.is_empty() { "app" } else { valid };
+        assert_eq!(cfg.token("alerts"), expected);
+    }
+    for invalid in [
+        "secret token",
+        "secret\ntoken",
+        "secret\x00token",
+        "secret/token",
+        "secret?token",
+        "secret#token",
+        "secret-token",
+        "secret\u{00e9}",
+    ] {
+        let Err(err) = Config::load(
+            Path::new("/nonexistent"),
+            base.into_iter()
+                .chain([("Forwarder__TopicTokens__alerts", invalid)])
+                .map(|(k, v)| (k.into(), v.into())),
+        ) else {
+            panic!("expected invalid topic token to be rejected");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains(invalid),
+            "error message leaked topic token: {msg}"
+        );
+    }
+}
+#[test]
 fn priority_defaults_and_full_mapping() {
     for (priority, expected) in [
         (None, 0),
