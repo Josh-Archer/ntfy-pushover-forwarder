@@ -36,19 +36,8 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           default_bump: patch
 
-      - name: Update Helm Chart Version
-        if: steps.tag_action.outputs.new_tag != ''
-        run: |
-          # Remove 'v' prefix for Helm versioning
-          NEW_VER="${{ steps.tag_action.outputs.new_version }}"
-          sed -i "s/^version: .*/version: ${NEW_VER}/" charts/ntfy-pushover-forwarder/Chart.yaml
-          
-      - name: Commit version bump back to Git
-        if: steps.tag_action.outputs.new_tag != ''
-        uses: stefanzweifel/git-auto-commit-action@b863ae1933cb653a53c021fe36dbb774e1fb9403 # v5.2.0
-        with:
-          commit_message: "chore(release): bump version to ${{ steps.tag_action.outputs.new_tag }} [skip ci]"
-          file_pattern: 'charts/ntfy-pushover-forwarder/Chart.yaml'
+      # No commit back to main: the owner-only ruleset on main rejects pushes from
+      # GITHUB_TOKEN. publish-helm stamps the chart version from this tag instead.
 
   # Runs in parallel with verify: warms the per-arch build cache natively (no
   # QEMU) without pushing anything. Pushing/tagging stays gated on verify.
@@ -201,9 +190,7 @@ jobs:
       - name: Package and Push Helm Chart (OCI)
         run: |
           cd charts/ntfy-pushover-forwarder
-          # The file was updated in the version job, but since that was a separate commit push,
-          # and this checkout is fresh, we manually update it again for this build cycle
-          # using the version from the 'version' job output.
+          # Chart.yaml in git is not bumped per release; stamp the version from the 'version' job.
           NEW_VER="${{ needs.version.outputs.new_version }}"
           sed -i "s/^version: .*/version: ${NEW_VER}/" Chart.yaml
           helm package .
