@@ -236,6 +236,13 @@ impl Config {
             "Topic names cannot contain /, ? or #"
         );
         ensure!(
+            config
+                .topic_tokens
+                .values()
+                .all(|v| v.is_empty() || v.bytes().all(|b| b.is_ascii_alphanumeric())),
+            "TopicTokens values must contain only ASCII alphanumeric characters"
+        );
+        ensure!(
             config.deduplication_store_path.is_empty()
                 || Path::new(&config.deduplication_store_path).file_name()
                     != Some(std::ffi::OsStr::new("cursors.json")),
