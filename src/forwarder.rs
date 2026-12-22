@@ -136,37 +136,8 @@ impl Forwarder {
         // reconnecting live and silently losing it if ntfy doesn't replay without since=.
         let mut pending = self.queue.lock().await.pending(&topic).map(|e| e.message);
         loop {
-            if let Some(message) = pending.as_ref() {
-                match self.deliver(&topic, message).await {
-                    Delivery::Transient => {
-                        self.count(&topic, 5).await;
-                        tokio::time::sleep(backoff(
-                            self.config.reconnect_initial_delay_milliseconds,
-                            attempt,
-                        ))
-                        .await;
-                        attempt = attempt.saturating_add(1);
-                        continue;
-                    }
-                    // The next deliver() waits on the webhook deadline. Do not count a
-                    // Pushover failure or drop the subscription for that wait.
-                    Delivery::Deferred => continue,
-                    Delivery::Success => {
-                        if self.acknowledge(&topic, &message.id).await.is_err() {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            continue;
-                        }
-                    }
-                    Delivery::Permanent => {
-                        if self.queue.lock().await.reject(&topic, &message.id).is_err() {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            continue;
-                        }
-                        self.sync_cursor(&topic).await;
-                    }
-                }
-                pending = None;
-            }
+            // A retained delivery is retried inside consume() after the stream is open, so a
+            // Pushover outage does not keep the topic unsubscribed (and /healthz at 503).
             let cursor = self.topics.lock().await[&topic].cursor.clone();
             let result = self
                 .consume(
@@ -233,7 +204,63 @@ impl Forwarder {
             StreamReader::new(stream),
             LinesCodec::new_with_max_length(MAX_LINE_BYTES),
         );
-        while let Some(line) = lines.next().await {
+        // Retry a retained delivery while the subscription stays open. Lines that arrive
+        // meanwhile are held in order and handled once the retained delivery settles.
+        let mut held: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut stream_ended = false;
+        while let Some(message) = pending.as_ref().cloned() {
+            let delay = match self.deliver(topic, &message).await {
+                Delivery::Transient => {
+                    self.count(topic, 5).await;
+                    let delay = backoff(self.config.reconnect_initial_delay_milliseconds, *attempt);
+                    *attempt = attempt.saturating_add(1);
+                    delay
+                }
+                // The next deliver() waits on the webhook deadline. Do not count a
+                // Pushover failure or drop the subscription for that wait.
+                Delivery::Deferred => Duration::ZERO,
+                Delivery::Success => {
+                    if self.acknowledge(topic, &message.id).await.is_err() {
+                        Duration::from_secs(1)
+                    } else {
+                        *pending = None;
+                        break;
+                    }
+                }
+                Delivery::Permanent => {
+                    if self.queue.lock().await.reject(topic, &message.id).is_err() {
+                        Duration::from_secs(1)
+                    } else {
+                        self.sync_cursor(topic).await;
+                        *pending = None;
+                        break;
+                    }
+                }
+            };
+            let deadline = tokio::time::Instant::now() + delay;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    line = lines.next(), if !stream_ended => {
+                        match line {
+                            Some(line) => held.push_back(line?),
+                            None => stream_ended = true,
+                        }
+                    }
+                }
+            }
+            if stream_ended {
+                // Still pending: keep it for the next connection.
+                return Ok(());
+            }
+        }
+        loop {
+            let line = match held.pop_front() {
+                Some(line) => Some(Ok(line)),
+                None if stream_ended => None,
+                None => lines.next().await,
+            };
+            let Some(line) = line else { break };
             let line = line?;
             // Reset only after stream activity, preventing tight reconnects on immediate EOF.
             *attempt = 0;
@@ -2064,6 +2091,168 @@ mod tests {
             assert_eq!(app.deliver("alerts", &m3).await, Delivery::Success);
             assert_eq!(fake.pushover_requests.load(Ordering::SeqCst), 2);
             assert_eq!(fake.grok_requests.lock().unwrap().len(), 2);
+        }
+    }
+
+    mod pending_subscription {
+        use super::*;
+        use axum::{Router, body::Body, extract::State, routing::get};
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Fake {
+            pushover_status: AtomicU16,
+            pushover_requests: AtomicUsize,
+            subscriptions: AtomicUsize,
+        }
+
+        async fn setup(pushover_code: u16) -> (Arc<Forwarder>, Arc<Fake>) {
+            let fake = Arc::new(Fake::default());
+            fake.pushover_status.store(pushover_code, Ordering::SeqCst);
+            async fn pushover(State(f): State<Arc<Fake>>) -> axum::http::StatusCode {
+                f.pushover_requests.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::from_u16(f.pushover_status.load(Ordering::SeqCst)).unwrap()
+            }
+            // ntfy JSON stream: one open event, then the connection stays idle and open.
+            async fn stream(State(f): State<Arc<Fake>>) -> Body {
+                f.subscriptions.fetch_add(1, Ordering::SeqCst);
+                let lines = futures_util::stream::unfold(false, |sent| async move {
+                    if sent {
+                        std::future::pending::<()>().await;
+                    }
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from_static(
+                            b"{\"id\":\"open1\",\"event\":\"open\"}\n",
+                        )),
+                        true,
+                    ))
+                });
+                Body::from_stream(lines)
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = Router::new()
+                .route("/pushover", axum::routing::post(pushover))
+                .route("/alerts/json", get(stream))
+                .with_state(fake.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let base = format!("http://{addr}");
+            let config = Config {
+                ntfy_url: base.clone(),
+                pushover_url: format!("{base}/pushover"),
+                pushover_user_key: "user".into(),
+                pushover_default_token: "app".into(),
+                topics: vec!["alerts".into()],
+                deduplication_window_seconds: 0,
+                max_retries: 1,
+                retry_delay_milliseconds: 1,
+                reconnect_initial_delay_milliseconds: 50,
+                send_recovery_alerts: false,
+                queue_store_path: std::env::temp_dir()
+                    .join(format!("pending-sub-queue-{}.json", rand::random::<u64>()))
+                    .to_string_lossy()
+                    .into(),
+                ..Config::default()
+            };
+            (Forwarder::new(config).unwrap(), fake)
+        }
+
+        fn retained(id: &str) -> Message {
+            Message {
+                id: id.into(),
+                event: "message".into(),
+                title: Some("Volume degraded".into()),
+                message: Some("still undelivered".into()),
+                priority: Some(5),
+                ..Message::default()
+            }
+        }
+
+        async fn wait_until(mut done: impl FnMut() -> bool, limit: Duration) -> bool {
+            let end = tokio::time::Instant::now() + limit;
+            while tokio::time::Instant::now() < end {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            done()
+        }
+
+        /// Regression for home#6689: a retained delivery that keeps failing (Pushover down)
+        /// must not stop the topic from subscribing, or /healthz stays 503 and liveness
+        /// restarts the forwarder forever.
+        #[tokio::test]
+        async fn retained_delivery_does_not_block_subscription() {
+            let (app, fake) = setup(503).await;
+            app.queue
+                .lock()
+                .await
+                .accept("alerts", &retained("p1"))
+                .unwrap();
+            let task = tokio::spawn(app.clone().listen("alerts".into()));
+            let subscribed = wait_until(
+                || fake.subscriptions.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                subscribed,
+                "topic never subscribed while a delivery was pending"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(app.topics.lock().await["alerts"].connected);
+            // The retained delivery is still retried, not dropped or acknowledged.
+            assert!(fake.pushover_requests.load(Ordering::SeqCst) >= 1);
+            let pending = app.queue.lock().await.pending("alerts").unwrap();
+            assert_eq!(pending.message.id, "p1");
+            task.abort();
+        }
+
+        /// Once Pushover recovers, the retained delivery is sent and acknowledged while
+        /// the subscription that was opened first stays in place.
+        #[tokio::test]
+        async fn retained_delivery_settles_after_pushover_recovers() {
+            let (app, fake) = setup(503).await;
+            app.queue
+                .lock()
+                .await
+                .accept("alerts", &retained("p2"))
+                .unwrap();
+            let task = tokio::spawn(app.clone().listen("alerts".into()));
+            assert!(
+                wait_until(
+                    || fake.subscriptions.load(Ordering::SeqCst) > 0,
+                    Duration::from_secs(5)
+                )
+                .await
+            );
+            fake.pushover_status.store(200, Ordering::SeqCst);
+            let settled = {
+                let app = app.clone();
+                let end = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut ok = false;
+                while tokio::time::Instant::now() < end {
+                    if app.queue.lock().await.pending("alerts").is_none() {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                ok
+            };
+            assert!(
+                settled,
+                "retained delivery was not acknowledged after recovery"
+            );
+            assert_eq!(
+                app.queue.lock().await.cursor("alerts"),
+                Some("p2"),
+                "acknowledging the retained delivery advances the cursor"
+            );
+            assert!(app.topics.lock().await["alerts"].connected);
+            assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 1);
+            task.abort();
         }
     }
 }
