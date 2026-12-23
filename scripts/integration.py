@@ -430,7 +430,34 @@ class Compatibility(unittest.TestCase):
         self.api.send(id='second', message='second')
         posts = self.posts(4)
         self.assertEqual([p['message'] for p in posts], ['first', 'first', 'first', 'second'])
-        self.assertTrue(any(since == 'first' for _, since, _ in self.api.subscriptions))
+        # Reconnect now happens before acknowledging the retained first message.
+        # Prove that after both have settled, a real stream interruption resumes
+        # from the last acknowledged cursor without posting either message again.
+        wait_for(lambda: self.metric('pending_messages') == 0)
+        with self.api.condition:
+            self.api.drop_streams += 1
+            self.api.condition.notify_all()
+        wait_for(lambda: any(since == 'second' for _, since, _ in self.api.subscriptions))
+        self.api.send(id='third', message='third')
+        self.assertEqual([p['message'] for p in self.posts(5)],
+                         ['first', 'first', 'first', 'second', 'third'])
+
+    def test_retained_delivery_drains_backlog_in_order_after_recovery(self):
+        self.start(MaxRetries=1, ReconnectInitialDelayMilliseconds=750)
+        self.api.responses = [500, 500, 200]
+        self.api.send(id='held-first', message='held-first')
+        self.posts(1)
+        # Outage recovery must reconnect before attempting the retained post.
+        wait_for(lambda: len(self.api.subscriptions) >= 2)
+        self.posts(2)
+        self.assertEqual(self.worker.health(), 'Healthy')
+        expected = [f'backlog-{i:03}' for i in range(150)]
+        for value in expected:
+            self.api.send(id=value, message=value)
+        posts = self.posts(3 + len(expected))
+        self.assertEqual([p['message'] for p in posts],
+                         ['held-first'] * 3 + expected)
+        wait_for(lambda: self.metric('pending_messages') == 0)
 
     def test_durable_pending_recovers_after_kill_and_history_expiry(self):
         with tempfile.TemporaryDirectory(prefix='ntfy-queue-', ignore_cleanup_errors=True) as directory:
