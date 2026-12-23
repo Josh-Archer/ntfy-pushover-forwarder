@@ -32,6 +32,11 @@ pub const METRICS: [&str; 7] = [
 pub(crate) const GROK_BOT: &str = "grokbot";
 pub(crate) const IDEMPOTENCY_HEADER: &str = "Idempotency-Key";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+// During a retained delivery, keep the live stream but apply TCP backpressure
+// instead of buffering an unbounded backlog in memory. One decoded line may
+// cross the byte watermark, so the hard payload bound is 2 * MAX_LINE_BYTES.
+const HELD_LINE_WATERMARK_BYTES: usize = MAX_LINE_BYTES;
+const HELD_LINE_LIMIT: usize = 128;
 const LOGO_CACHE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Default)]
 pub struct TopicState {
@@ -207,6 +212,7 @@ impl Forwarder {
         // Retry a retained delivery while the subscription stays open. Lines that arrive
         // meanwhile are held in order and handled once the retained delivery settles.
         let mut held: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut held_bytes = 0usize;
         let mut stream_ended = false;
         while let Some(message) = pending.as_ref().cloned() {
             let delay = match self.deliver(topic, &message).await {
@@ -241,9 +247,15 @@ impl Forwarder {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
-                    line = lines.next(), if !stream_ended => {
+                    line = lines.next(), if !stream_ended
+                        && held.len() < HELD_LINE_LIMIT
+                        && held_bytes < HELD_LINE_WATERMARK_BYTES => {
                         match line {
-                            Some(line) => held.push_back(line?),
+                            Some(line) => {
+                                let line = line?;
+                                held_bytes += line.len();
+                                held.push_back(line);
+                            }
                             None => stream_ended = true,
                         }
                     }
